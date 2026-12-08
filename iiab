@@ -469,8 +469,8 @@ fi
 # RasPiOS 13's rpi-swap defaults to zram+file, but the block above overrides it
 # with a plain SD-card swapfile.  Add a compressed-RAM swap device at higher
 # priority so hot anonymous pages stay in RAM (and off the SD card); the large
-# swapfile remains as the fallback when zram fills.  512 MiB is about 1.25x the
-# RAM on a Zero 2W and a small, safe addition on larger boards.
+# swapfile remains as the fallback when zram fills.  The size follows
+# rpi-swap's Zram defaults (RamMultiplier=1, MaxSizeMiB=2048).
 if [ -f /etc/rpi/swap.conf ] && [ -f /usr/lib/systemd/zram-generator.conf ] && [ ! -f /etc/systemd/zram-generator.conf.d/50-iiab-zram.conf ]; then
     echo -e "\nAdding compressed-RAM swap (zram) in front of the IIAB swapfile..."
     mkdir -p /etc/systemd/zram-generator.conf.d/
@@ -478,7 +478,7 @@ if [ -f /etc/rpi/swap.conf ] && [ -f /usr/lib/systemd/zram-generator.conf ] && [
 [zram0]
 host-memory-limit=none
 fs-type=swap
-zram-size=512
+zram-size=min(ram, max(2048, ram / 2))
 compression-algorithm=zstd
 swap-priority=200
 EOF
