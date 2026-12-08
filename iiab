@@ -45,12 +45,6 @@ FLAGDIR=/etc/iiab/install-flags
 APTPATH=/usr/bin    # Avoids problematic /usr/local/bin/apt on Linux Mint
 reboot_needed=false
 
-# Detect if we are in a chroot or container (to avoid reboots, etc)
-IS_CHROOT=false
-if ischroot -t 2>/dev/null || systemd-detect-virt --container -q 2>/dev/null; then
-    IS_CHROOT=true
-fi
-
 FAST=false    # YOUR OWN RISK: Fewer security & user education prompts.
 MFABT=false   # As above BUT bypasses editing of local_vars.yml + apt updates.
 # When you have no time to read the MFABT book: "Move Fast and Break Things:
@@ -62,25 +56,6 @@ local_vars_profile=""   # Profile chosen by a flag (0/1/2/3/m/n/t); empty = prom
 REPO_BOUNDARY=1561    # iiab/iiab's lowest PR as of October 2020
 pr_changes_local_vars=false
 clones_and_pulls_done=false
-
-custom_ifconfig() {
-  # use ifconfig instead of hostname on android
-  printf 'http://localhost:8085\n'
-  ifconfig 2>/dev/null | \
-    awk '/inet / && !/127.0.0.1/ {print $2}' | \
-    tac | \
-    sed 's#^#http://#; s/$/:8085/'
-}
-custom_hostname() {
-  hostname -f | sed 's#^#http://#'
-  hostname | sed 's#^#http://#'
-  hostname -I | xargs -n1 | awk '{
-    if ($1 ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/)
-      print "0 " $0;
-    else
-      print "1 " $0;
-  }' | sort -k1,1n -k2,2V | cut -d' ' -f2- | sed 's#^#http://#'
-}
 
 profile_is_valid() {
     case $1 in
@@ -100,11 +75,13 @@ require_valid_local_vars_profile() {
     fi
 }
 
-if [[ $(id -un) != "root" ]]; then
-    echo -e "\nPlease run: sudo iiab\n"
-    exit 1
-fi
+pr_number_is_valid() {
+    [[ $1 =~ ^[1-9][0-9]*$ ]]
+}
 
+# Parse CLI args before any side effects (including the root check and mkdir),
+# so a bad option or PR number fails immediately -- not after cloning repos or
+# writing a bad line to /etc/iiab/pr-queue.
 while [[ $# -gt 0 ]]; do
     case $1 in
         -f|--fast)
@@ -168,10 +145,48 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         *)
+            # Remaining args are PR numbers.  Validate them now, instead of
+            # queueing a typo that pull-prs would only reject much later.
+            for pr_arg in "$@"; do
+                if ! pr_number_is_valid "$pr_arg"; then
+                    echo -e "\nInvalid PR number: '$pr_arg' -- use e.g. 'sudo iiab 4533'\n" >&2
+                    exit 1
+                fi
+            done
             break    # Leaves PR numbers for /etc/iiab/pr-queue
             ;;
     esac
 done
+
+if [[ $(id -un) != "root" ]]; then
+    echo -e "\nPlease run: sudo iiab\n"
+    exit 1
+fi
+
+# Detect if we are in a chroot or container (to avoid reboots, etc)
+IS_CHROOT=false
+if ischroot -t 2>/dev/null || systemd-detect-virt --container -q 2>/dev/null; then
+    IS_CHROOT=true
+fi
+
+custom_ifconfig() {
+  # use ifconfig instead of hostname on android
+  printf 'http://localhost:8085\n'
+  ifconfig 2>/dev/null | \
+    awk '/inet / && !/127.0.0.1/ {print $2}' | \
+    tac | \
+    sed 's#^#http://#; s/$/:8085/'
+}
+custom_hostname() {
+  hostname -f | sed 's#^#http://#'
+  hostname | sed 's#^#http://#'
+  hostname -I | xargs -n1 | awk '{
+    if ($1 ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/)
+      print "0 " $0;
+    else
+      print "1 " $0;
+  }' | sort -k1,1n -k2,2V | cut -d' ' -f2- | sed 's#^#http://#'
+}
 
 mkdir -p "$FLAGDIR"    # Which also creates /etc/iiab for the step just below
 
@@ -289,7 +304,7 @@ pull-prs() {
     # Similar to 'for pr in "$@"' but survives reboots:
     while [ -s /etc/iiab/pr-queue ]; do    # Test that file exists & is non-empty
         pr=$(head -1 /etc/iiab/pr-queue)    # Try the next PR, from top of queue
-        if ! [[ "$pr" =~ ^[1-9][0-9]*$ ]]; then
+        if ! pr_number_is_valid "$pr"; then
             echo -e "\n\e[1mInvalid PR number:\e[0m $pr\n"
             drop_pr_from_queue
             continue
