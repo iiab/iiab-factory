@@ -182,7 +182,7 @@ if [ -f "$FLAGDIR/iiab-complete" ]; then
     exit 0
 fi
 
-# Save CLI params (PR #s) for Section H. so 'sudo iiab' continues after reboots
+# Save CLI params (PR #s) for Sections C and H. so 'sudo iiab' continues after reboots
 # (dedupe, keeping order, so retries don't re-apply the same PR)
 if [ $# -ne 0 ]; then
     for pr_arg in "$@"; do
