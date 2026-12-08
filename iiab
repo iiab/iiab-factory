@@ -466,6 +466,25 @@ EOF
     reboot_needed=true
 fi
 
+# RasPiOS 13's rpi-swap defaults to zram+file, but the block above overrides it
+# with a plain SD-card swapfile.  Add a compressed-RAM swap device at higher
+# priority so hot anonymous pages stay in RAM (and off the SD card); the large
+# swapfile remains as the fallback when zram fills.  512 MiB is about 1.25x the
+# RAM on a Zero 2W and a small, safe addition on larger boards.
+if [ -f /etc/rpi/swap.conf ] && [ -f /usr/lib/systemd/zram-generator.conf ] && [ ! -f /etc/systemd/zram-generator.conf.d/50-iiab-zram.conf ]; then
+    echo -e "\nAdding compressed-RAM swap (zram) in front of the IIAB swapfile..."
+    mkdir -p /etc/systemd/zram-generator.conf.d/
+    cat << EOF > /etc/systemd/zram-generator.conf.d/50-iiab-zram.conf
+[zram0]
+host-memory-limit=none
+fs-type=swap
+zram-size=512
+compression-algorithm=zstd
+swap-priority=200
+EOF
+    reboot_needed=true
+fi
+
 # F. Mandate OS SECURITY/UPDATES if 'apt update' has any (THEN REBOOT, AS NEC)
 # Educate implementer while waiting for 'apt update'
 echo -e "\n\n ██████████████████████████████████████████████████████████████████████████████"
