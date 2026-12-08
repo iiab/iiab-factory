@@ -13,7 +13,7 @@
 # /etc/iiab/local_vars.yml so that the iiab-admin role exercises its
 # account-creation path.  NOTE: '-t' alone still prompts for a profile and for
 # editing local_vars.yml.  For a non-interactive unittest-profile deploy, run
-# 'sudo iiab -tr0' instead.
+# 'sudo iiab -t -r --profile=0' instead.
 
 # 1. WARNING: NOOBS IS *NOT* SUPPORTED, as its partitioning is very different.
 #    On a Raspberry Pi, WE RECOMMEND YOU INSTALL THE LATEST RASPBERRY PI OS:
@@ -54,7 +54,8 @@ curl https://raw.githubusercontent.com/iiab/iiab-factory/master/iiab | sudo tee 
 sudo chmod 0755 /usr/sbin/iiab
 
 # Run install script!  '-t' is the test-deploy flag (see the note above).  Add
-# -r0 (i.e. 'sudo iiab -tr0') for a non-interactive unittest-profile deploy.
+# '-r --profile=0' (i.e. 'sudo iiab -t -r --profile=0') for a non-interactive
+# unittest-profile deploy.
 # CLI params (PR #s) are passed on for easy community testing -- SEE "Install
 # optional PR's" in /usr/sbin/iiab
 # EXAMPLE: curl iiab.io/test.txt | bash -s 361 2604 2607

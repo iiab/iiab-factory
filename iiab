@@ -82,6 +82,24 @@ custom_hostname() {
   }' | sort -k1,1n -k2,2V | cut -d' ' -f2- | sed 's#^#http://#'
 }
 
+profile_is_valid() {
+    case $1 in
+        0|1|2|3|m|n|t) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_valid_local_vars_profile() {
+    if [[ -z $1 ]]; then
+        echo -e "\nMissing profile: --profile={0|1|2|3|m|n|t}\n" >&2
+        exit 1
+    fi
+    if ! profile_is_valid "$1"; then
+        echo -e "\nInvalid profile: '$1' -- use --profile={0|1|2|3|m|n|t}\n" >&2
+        exit 1
+    fi
+}
+
 if [[ $(id -un) != "root" ]]; then
     echo -e "\nPlease run: sudo iiab\n"
     exit 1
@@ -106,20 +124,18 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -p|--profile)
-            # EXAMPLE: 'sudo iiab -p 0' (or 'sudo iiab -p t')
-            if [[ $# -lt 2 ]]; then
-                echo -e "\nMissing profile: -p {0|1|2|3|m|n|t}\n" >&2
-                exit 1
-            fi
+            # EXAMPLE: 'sudo iiab --profile=0' (or 'sudo iiab --profile=t')
+            require_valid_local_vars_profile "${2-}"
             local_vars_profile=$2
             shift 2
             ;;
         --profile=*)
             local_vars_profile=${1#*=}
+            require_valid_local_vars_profile "$local_vars_profile"
             shift
             ;;
         -*)
-            # Combined short flags: -tr0 == -t -r + profile 0
+            # Combined short flags, e.g. -tr (choose the profile with --profile=)
             short_flags=${1#-}
             while [[ -n $short_flags ]]; do
                 case ${short_flags:0:1} in
@@ -139,6 +155,7 @@ while [[ $# -gt 0 ]]; do
                     p)
                         short_flags=${short_flags:1}
                         local_vars_profile=$short_flags
+                        require_valid_local_vars_profile "$local_vars_profile"
                         break
                         ;;
                     *)
