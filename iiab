@@ -56,6 +56,7 @@ local_vars_profile=""   # Profile chosen by a flag (0/1/2/3/m/n/t); empty = prom
 REPO_BOUNDARY=1561    # iiab/iiab's lowest PR as of October 2020
 pr_changes_local_vars=false
 clones_and_pulls_done=false
+pr_args=()    # PR numbers from the command line, in the order given
 
 profile_is_valid() {
     case $1 in
@@ -79,9 +80,10 @@ pr_number_is_valid() {
     [[ $1 =~ ^[1-9][0-9]*$ ]]
 }
 
-# Parse CLI args before any side effects (including the root check and mkdir),
-# so a bad option or PR number fails immediately -- not after cloning repos or
-# writing a bad line to /etc/iiab/pr-queue.
+# Parse CLI options and PR numbers (in any order) before any side effects
+# (including the root check and mkdir), so a bad option or PR number fails
+# immediately -- not after cloning repos or writing a bad line to
+# /etc/iiab/pr-queue.
 while [[ $# -gt 0 ]]; do
     case $1 in
         -f|--fast)
@@ -145,15 +147,14 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         *)
-            # Remaining args are PR numbers.  Validate them now, instead of
-            # queueing a typo that pull-prs would only reject much later.
-            for pr_arg in "$@"; do
-                if ! pr_number_is_valid "$pr_arg"; then
-                    echo -e "\nInvalid PR number: '$pr_arg' -- use e.g. 'sudo iiab 4533'\n" >&2
-                    exit 1
-                fi
-            done
-            break    # Leaves PR numbers for /etc/iiab/pr-queue
+            # PR numbers can be interleaved with options.  Validate each now,
+            # instead of queueing a typo that pull-prs would only reject later.
+            if ! pr_number_is_valid "$1"; then
+                echo -e "\nInvalid PR number: '$1' -- use e.g. 'sudo iiab 4533'\n" >&2
+                exit 1
+            fi
+            pr_args+=("$1")
+            shift
             ;;
     esac
 done
@@ -199,8 +200,8 @@ fi
 
 # Save CLI params (PR #s) for Sections C and H. so 'sudo iiab' continues after reboots
 # (dedupe, keeping order, so retries don't re-apply the same PR)
-if [ $# -ne 0 ]; then
-    for pr_arg in "$@"; do
+if [ ${#pr_args[@]} -ne 0 ]; then
+    for pr_arg in "${pr_args[@]}"; do
         grep -qxF -- "$pr_arg" /etc/iiab/pr-queue 2> /dev/null ||
             printf '%s\n' "$pr_arg" >> /etc/iiab/pr-queue
     done
