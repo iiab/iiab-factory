@@ -193,7 +193,7 @@ fi
 
 
 # PREREQ for clone-repos() too
-$($MFABT) &&
+$MFABT &&
     $APTPATH/apt update
 command -v grep &> /dev/null ||
     $APTPATH/apt -y install grep    # AVOID UX CLUTTER+DELAYS
@@ -492,7 +492,7 @@ else
         rm -f "$pr_files_json"
     fi
 
-    if $($pr_changes_local_vars); then
+    if $pr_changes_local_vars; then
         echo -e "\n  \e[44;1m                                                                           \e[0m"
         echo -e "  \e[44;1m              At least one PR will change your local_vars.yml              \e[0m"
         echo -e "  \e[44;1m                                                                           \e[0m"
@@ -518,7 +518,7 @@ else
 
     # Test deploys exercise the legacy "create/configure an admin user" path.
     # Apply this before the edit prompt so users can override it.
-    if $($TEST_DEPLOY); then
+    if $TEST_DEPLOY; then
         echo -e "\nTEST DEPLOY: setting iiab_admin_user_install: True in /etc/iiab/local_vars.yml\n"
         if grep -q '^iiab_admin_user_install:' /etc/iiab/local_vars.yml; then
             sed -i 's/^iiab_admin_user_install:.*/iiab_admin_user_install: True/' /etc/iiab/local_vars.yml
@@ -527,7 +527,7 @@ else
         fi
     fi
 
-    if ! $($MFABT); then
+    if ! $MFABT; then
         echo -en "\nEdit /etc/iiab/local_vars.yml to customize your Internet-in-a-Box? [Y/n] "
         read -n 1 -r ans < /dev/tty
         echo
@@ -589,7 +589,7 @@ echo -e " ██  (Remember this command. This message will disappear from your 
 echo -e " ██                                                                          ██"
 echo -e " ██████████████████████████████████████████████████████████████████████████████"
 
-if ! $($MFABT); then
+if ! $MFABT; then
     echo -e "\n\n'apt update' is checking for OS updates, \e[1mwhich may force a reboot...\e[0m\n"
     # echo -e "2019-07-11 TEMP WORKAROUND FOR RASPBIAN BUSTER'S testing->stable apt GLITCH...\nDetails @ https://github.com/iiab/iiab/issues/1856\n"
     # apt -y update || true    # Overrides 'set -e'
@@ -607,7 +607,7 @@ if ! $($MFABT); then
         cat /tmp/apt.stdout    # e.g. "5 packages can be upgraded. Run 'apt list --upgradable' to see them.\n"
         echo -e "\nYour OS will now be upgraded...this takes time. THEN IT WILL REBOOT (IF NEC!)\n"
 
-        if ! $($FAST); then
+        if ! $FAST; then
             echo -n "Hit any key to confirm you'll RUN 'sudo iiab' AFTER IT REBOOTS: "
             read -n 1 -r ans < /dev/tty
             echo; echo
@@ -615,7 +615,7 @@ if ! $($MFABT); then
         $APTPATH/apt -y dist-upgrade
     else
         cat /tmp/apt.stdout    # "All packages are up to date.\n"
-        if ! $($FAST); then
+        if ! $FAST; then
             echo -ne "\nHit any key to confirm you'll TRY TO RERUN 'sudo iiab' IF THERE IS A PROBLEM: "
             read -n 1 -r ans < /dev/tty
             echo; echo
@@ -629,7 +629,7 @@ if ! $($MFABT); then
     boot_dir_last_mod_file=$(date -r "/boot/$(ls -t /boot | head -1)" +%s) # 1970-01-01
     # Works w/o RTC (real-time clock, i.e. battery) because:
     # Both 'apt' installs to /boot and IIAB installs require Internet (e.g. NTP).
-    if ! $IS_CHROOT && { (( bootup_time < boot_dir_last_mod_file )) || $($reboot_needed); }; then
+    if ! $IS_CHROOT && { (( bootup_time < boot_dir_last_mod_file )) || $reboot_needed; }; then
         echo -e "\nREBOOTING NOW - please RUN 'sudo iiab' AFTER IT REBOOTS\n"
         reboot
         exit 0    # Nec to avoid bogus continuation & misleading output below
@@ -649,7 +649,7 @@ if [ -e /dev/mmcblk0p2 ] && tune2fs -l /dev/mmcblk0p2 &> /dev/null; then
 fi
 
 # H. For a smoother + tighter UX in above interactive portion
-if ! $($clones_and_pulls_done); then
+if ! $clones_and_pulls_done; then
     clone-repos
     pull-prs
 fi
