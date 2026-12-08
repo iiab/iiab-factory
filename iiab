@@ -475,11 +475,11 @@ else
                 #jq -r '.[].filename' "$pr_files_json" > /tmp/iiab-pr-filelist
                 #if grep -q "^vars/$local_vars_src_file$" /tmp/iiab-pr-filelist; then
                 # Defer jq install til later for smooth UX: (grep works w/o apt delays!)
-                if grep -q '^\s*"filename": "vars/'$local_vars_src_file'",$' "$pr_files_json"; then
+                if grep -qF "\"filename\": \"vars/$local_vars_src_file\"," "$pr_files_json"; then
                     pr_changes_local_vars=true
                     break
                 fi
-                file_count=$(grep -c '"filename":' "$pr_files_json" || true)
+                file_count=$(grep -cF '"filename":' "$pr_files_json" || true)
                 if (( file_count < 100 )); then
                     break
                 fi
