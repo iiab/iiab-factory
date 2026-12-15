@@ -80,11 +80,12 @@ custom_hostname() {
 }
 
 # On a new image, apt-daily and unattended-upgrades can hold apt's locks for a
-# long time.  Before 'apt update': stop the apt timers for this run (they start
-# again at the next boot), stop a running apt-daily (it only refreshes package
-# lists), let a running unattended-upgrades finish (its updates are ones the
-# 'apt -y dist-upgrade' below installs anyway), then wait up to 10 min for any
-# other apt run.  iiab/iiab's stage 1 does the same: roles/1-prep/tasks/apt-lock.yml
+# long time.  Before apt runs: stop the apt timers for this run (they start again
+# at the next boot, or when an upgrade of apt restarts them), stop a running
+# apt-daily (it only downloads), let a running unattended-upgrades finish (its
+# updates are ones the 'apt -y dist-upgrade' below installs anyway), then wait
+# for any other apt run.  Stage 1 waits the same way for the dpkg locks:
+# https://github.com/iiab/iiab/pull/4612
 unattended_upgrades_running() {
     [[ $(systemctl is-active apt-daily-upgrade.service 2> /dev/null) =~ ^(active|activating|deactivating)$ ]] && return
     local pid
@@ -92,6 +93,7 @@ unattended_upgrades_running() {
     [[ $pid =~ ^[0-9]+$ ]] && grep -qs unattended-upgrade /proc/$pid/cmdline
 }
 wait_for_apt() {
+    local limit
     systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service 2> /dev/null || true
     if unattended_upgrades_running; then
         echo -e "\nWaiting for unattended-upgrades to finish installing OS updates, which can take"
@@ -101,13 +103,19 @@ wait_for_apt() {
         done
     fi
     command -v python3 &> /dev/null || return 0
-    # apt and dpkg take fcntl locks, which 'flock' doesn't see, so this uses Python
-    python3 << 'EOF'
+    # Like apt itself, wait with no time limit when run from a terminal, else up
+    # to 10 min.  apt and dpkg take fcntl locks, which 'flock' doesn't see.
+    [ -t 0 ] && limit=0 || limit=600
+    python3 -I - $limit << 'EOF'
 import fcntl, signal, sys
 signal.signal(signal.SIGALRM, lambda *_: sys.exit("\n" + lock + " is still held by another apt run after 10 minutes"))
-signal.alarm(600)
+signal.alarm(int(sys.argv[1]))
 for lock in ("/var/lib/apt/lists/lock", "/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"):
-    with open(lock, "a") as f:
+    try:
+        f = open(lock, "a")
+    except OSError:
+        continue
+    with f:
         try:
             fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -356,9 +364,9 @@ fi
 
 # C. Position & customize /etc/iiab/local_vars.yml
 command -v wget &> /dev/null ||
-    $APTPATH/apt -y install wget    # AVOID UX CLUTTER+DELAYS: 4 MORE ABOVE
+    { wait_for_apt; $APTPATH/apt -y install wget; }    # AVOID UX CLUTTER+DELAYS: 4 MORE ABOVE
 command -v nano &> /dev/null ||
-    $APTPATH/apt -y install nano    # AVOID UX CLUTTER+DELAYS: 5 MORE ABOVE
+    { wait_for_apt; $APTPATH/apt -y install nano; }    # AVOID UX CLUTTER+DELAYS: 5 MORE ABOVE
 if [ -f /etc/iiab/local_vars.yml ]; then
 
     # FUTURE: Test if their local_vars.yml is sufficiently version-compatible ?
