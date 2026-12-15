@@ -110,17 +110,21 @@ wait_for_apt() {
 import fcntl, signal, sys
 signal.signal(signal.SIGALRM, lambda *_: sys.exit("\n" + lock + " is still held by another apt run after 10 minutes"))
 signal.alarm(int(sys.argv[1]))
+held = []    # lock-frontend stays held while the dpkg lock is taken, in apt's order
 for lock in ("/var/lib/apt/lists/lock", "/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"):
     try:
         f = open(lock, "a")
     except OSError:
         continue
-    with f:
-        try:
-            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            print("Waiting for another apt run to release " + lock + " ...", flush=True)
-            fcntl.lockf(f, fcntl.LOCK_EX)
+    try:
+        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("Waiting for another apt run to release " + lock + " ...", flush=True)
+        fcntl.lockf(f, fcntl.LOCK_EX)
+    if lock.startswith("/var/lib/dpkg/"):
+        held.append(f)
+    else:
+        f.close()
 EOF
 }
 
