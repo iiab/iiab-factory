@@ -80,29 +80,28 @@ custom_hostname() {
 }
 
 # On a new image, apt-daily and unattended-upgrades can hold apt's locks for a
-# long time.  So the enabled apt timers stay off until IIAB is installed: they
-# are listed in $APT_TIMERS, which the end of this script enables again, even
-# after a reboot.  A running apt-daily is stopped (it only downloads).
-APT_TIMERS=$FLAGDIR/apt-timers-disabled
-disable_apt_timers() {
-    local timer
-    if [ ! -f $APT_TIMERS ]; then
-        for timer in apt-daily.timer apt-daily-upgrade.timer; do
-            if systemctl -q is-enabled $timer 2> /dev/null; then
-                echo $timer
-            fi
-        done > $APT_TIMERS
-        if [ -s $APT_TIMERS ]; then
-            systemctl disable --now $(cat $APT_TIMERS) || true    # Overrides 'set -e'
-        fi
+# long time, and maintenance jobs slow the install down.  Their timers that are
+# enabled stay off until IIAB is installed: they are listed in $TIMERS_OFF and
+# enabled again when this script exits, except across its own reboot.
+TIMERS_OFF=$FLAGDIR/timers-disabled
+disable_timers() {
+    if [ ! -f $TIMERS_OFF ]; then
+        systemctl list-unit-files --state=enabled --no-legend apt-daily.timer \
+            apt-daily-upgrade.timer apt-listchanges.timer man-db.timer \
+            plocate-updatedb.timer fstrim.timer e2scrub_all.timer \
+            phpsessionclean.timer | cut -d' ' -f1 > $TIMERS_OFF
     fi
-    systemctl stop apt-daily.service 2> /dev/null || true    # Overrides 'set -e'
+    if [ -s $TIMERS_OFF ]; then
+        systemctl disable --now $(cat $TIMERS_OFF) || true    # Overrides 'set -e'
+    fi
+    systemctl stop apt-daily.service 2> /dev/null || true    # It only downloads
+    trap enable_timers EXIT
 }
-enable_apt_timers() {
-    if [ -s $APT_TIMERS ]; then
-        systemctl enable --now $(cat $APT_TIMERS) || true    # Overrides 'set -e'
+enable_timers() {
+    if [ -s $TIMERS_OFF ]; then
+        systemctl enable --now $(cat $TIMERS_OFF) || true    # Overrides 'set -e'
     fi
-    rm -f $APT_TIMERS
+    rm -f $TIMERS_OFF
 }
 unattended_upgrades_running() {
     [[ $(systemctl is-active apt-daily-upgrade.service 2> /dev/null) =~ ^(active|activating|deactivating)$ ]] && return
@@ -347,7 +346,7 @@ if [ -f $FLAGDIR/iiab-complete ]; then
     exit 0
 fi
 
-disable_apt_timers
+disable_timers
 
 # C. Position & customize /etc/iiab/local_vars.yml
 command -v wget &> /dev/null ||
@@ -560,6 +559,7 @@ if ! $($MFABT); then
     # Both 'apt' installs to /boot and IIAB installs require Internet (e.g. NTP).
     if ! $IS_CHROOT && { (( bootupTime < bootDirLastModFile )) || $($reboot_needed); }; then
         echo -e "\nREBOOTING NOW - please RUN 'sudo iiab' AFTER IT REBOOTS\n"
+        trap - EXIT    # The timers stay off across this reboot
         reboot
         exit 0    # Nec to avoid bogus continuation & misleading output below
     fi
@@ -644,7 +644,7 @@ if $(systemctl -q is-active transmission-daemon) && ! $IS_CHROOT; then
     transmission-remote -n Admin:changeme -t all --start
 fi
 
-enable_apt_timers
+enable_timers
 touch $FLAGDIR/iiab-complete
 
 # K. Educate Implementers prior to rebooting!
