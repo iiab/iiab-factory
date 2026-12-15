@@ -80,52 +80,35 @@ custom_hostname() {
 }
 
 # On a new image, apt-daily and unattended-upgrades can hold apt's locks for a
-# long time.  Before apt runs: stop the apt timers for this run (they start again
-# at the next boot, or when an upgrade of apt restarts them), stop a running
-# apt-daily (it only downloads), let a running unattended-upgrades finish (its
-# updates are ones the 'apt -y dist-upgrade' below installs anyway), then wait
-# for any other apt run.  Stage 1 waits the same way for the dpkg locks:
-# https://github.com/iiab/iiab/pull/4612
+# long time.  So the enabled apt timers stay off until IIAB is installed: they
+# are listed in $APT_TIMERS, which the end of this script enables again, even
+# after a reboot.  A running apt-daily is stopped (it only downloads).
+APT_TIMERS=$FLAGDIR/apt-timers-disabled
+disable_apt_timers() {
+    local timer
+    if [ ! -f $APT_TIMERS ]; then
+        for timer in apt-daily.timer apt-daily-upgrade.timer; do
+            if systemctl -q is-enabled $timer 2> /dev/null; then
+                echo $timer
+            fi
+        done > $APT_TIMERS
+        if [ -s $APT_TIMERS ]; then
+            systemctl disable --now $(cat $APT_TIMERS) || true    # Overrides 'set -e'
+        fi
+    fi
+    systemctl stop apt-daily.service 2> /dev/null || true    # Overrides 'set -e'
+}
+enable_apt_timers() {
+    if [ -s $APT_TIMERS ]; then
+        systemctl enable --now $(cat $APT_TIMERS) || true    # Overrides 'set -e'
+    fi
+    rm -f $APT_TIMERS
+}
 unattended_upgrades_running() {
     [[ $(systemctl is-active apt-daily-upgrade.service 2> /dev/null) =~ ^(active|activating|deactivating)$ ]] && return
     local pid
     pid=$(cat /var/run/unattended-upgrades.pid 2> /dev/null) || return
     [[ $pid =~ ^[0-9]+$ ]] && grep -qs unattended-upgrade /proc/$pid/cmdline
-}
-wait_for_apt() {
-    local limit
-    systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service 2> /dev/null || true
-    if unattended_upgrades_running; then
-        echo -e "\nWaiting for unattended-upgrades to finish installing OS updates, which can take"
-        echo -e "a long time on a new image (progress in /var/log/unattended-upgrades/)...\n"
-        while unattended_upgrades_running; do
-            sleep 10
-        done
-    fi
-    command -v python3 &> /dev/null || return 0
-    # Like apt itself, wait with no time limit when run from a terminal, else up
-    # to 10 min.  apt and dpkg take fcntl locks, which 'flock' doesn't see.
-    [ -t 0 ] && limit=0 || limit=600
-    python3 -I - $limit << 'EOF'
-import fcntl, signal, sys
-signal.signal(signal.SIGALRM, lambda *_: sys.exit("\n" + lock + " is still held by another apt run after 10 minutes"))
-signal.alarm(int(sys.argv[1]))
-held = []    # lock-frontend stays held while the dpkg lock is taken, in apt's order
-for lock in ("/var/lib/apt/lists/lock", "/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"):
-    try:
-        f = open(lock, "a")
-    except OSError:
-        continue
-    try:
-        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("Waiting for another apt run to release " + lock + " ...", flush=True)
-        fcntl.lockf(f, fcntl.LOCK_EX)
-    if lock.startswith("/var/lib/dpkg/"):
-        held.append(f)
-    else:
-        f.close()
-EOF
 }
 
 if [[ $(id -un) != "root" ]]; then
@@ -153,10 +136,8 @@ fi
 
 
 # 1. Subroutine for B.  Returns true (0) if username ($1) exists with password ($2)
-if $($MFABT); then
-    wait_for_apt
+$($MFABT) &&
     $APTPATH/apt update             # PREREQ for clone-repos() too!
-fi
 command -v grep &> /dev/null ||
     $APTPATH/apt -y install grep    # AVOID UX CLUTTER+DELAYS: 5 MORE BELOW
 command -v perl &> /dev/null ||
@@ -366,11 +347,13 @@ if [ -f $FLAGDIR/iiab-complete ]; then
     exit 0
 fi
 
+disable_apt_timers
+
 # C. Position & customize /etc/iiab/local_vars.yml
 command -v wget &> /dev/null ||
-    { wait_for_apt; $APTPATH/apt -y install wget; }    # AVOID UX CLUTTER+DELAYS: 4 MORE ABOVE
+    $APTPATH/apt -y install wget    # AVOID UX CLUTTER+DELAYS: 4 MORE ABOVE
 command -v nano &> /dev/null ||
-    { wait_for_apt; $APTPATH/apt -y install nano; }    # AVOID UX CLUTTER+DELAYS: 5 MORE ABOVE
+    $APTPATH/apt -y install nano    # AVOID UX CLUTTER+DELAYS: 5 MORE ABOVE
 if [ -f /etc/iiab/local_vars.yml ]; then
 
     # FUTURE: Test if their local_vars.yml is sufficiently version-compatible ?
@@ -447,7 +430,6 @@ else
         echo -e "  \e[44;1m                                                                           \e[0m"
         echo -e "  \e[44;1m                   SO LET'S CLONE & PULL FIRST (1-2 min)                   \e[0m"
         echo -e "  \e[44;1m                                                                           \e[0m\n\n"
-        wait_for_apt
         $APTPATH/apt update    # -q useless; -qq too quiet (an option if optimizing later nec)
         clone-repos
         pull-prs
@@ -529,7 +511,14 @@ echo -e " ██                                                                
 echo -e " ██████████████████████████████████████████████████████████████████████████████"
 
 if ! $($MFABT); then
-    wait_for_apt
+    # Its updates are ones the 'apt -y dist-upgrade' below installs anyway
+    if unattended_upgrades_running; then
+        echo -e "\nWaiting for unattended-upgrades to finish installing OS updates, which can take"
+        echo -e "a long time on a new image (progress in /var/log/unattended-upgrades/)...\n"
+        while unattended_upgrades_running; do
+            sleep 10
+        done
+    fi
     echo -e "\n\n'apt update' is checking for OS updates, \e[1mwhich may force a reboot...\e[0m\n"
     # echo -e "2019-07-11 TEMP WORKAROUND FOR RASPBIAN BUSTER'S testing->stable apt GLITCH...\nDetails @ https://github.com/iiab/iiab/issues/1856\n"
     # apt -y update || true    # Overrides 'set -e'
@@ -655,6 +644,7 @@ if $(systemctl -q is-active transmission-daemon) && ! $IS_CHROOT; then
     transmission-remote -n Admin:changeme -t all --start
 fi
 
+enable_apt_timers
 touch $FLAGDIR/iiab-complete
 
 # K. Educate Implementers prior to rebooting!
