@@ -133,6 +133,8 @@ if [ $# -ne 0 ]; then
     printf '%s\n' "$@" >> /etc/iiab/pr-queue
 fi
 
+# Before the first apt command below
+[ -f $FLAGDIR/iiab-complete ] || disable_timers
 
 # 1. Subroutine for B.  Returns true (0) if username ($1) exists with password ($2)
 $($MFABT) &&
@@ -345,8 +347,6 @@ if [ -f $FLAGDIR/iiab-complete ]; then
     echo -e "$FLAGDIR/iiab-complete -- nothing to do.\n"
     exit 0
 fi
-
-disable_timers
 
 # C. Position & customize /etc/iiab/local_vars.yml
 command -v wget &> /dev/null ||
