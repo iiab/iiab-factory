@@ -15,7 +15,7 @@ echo '<tr><td>ZIM</td><td>ZIM_SIZE</td><td>IDX_SIZE</td><td>TOTAL_SIZE</td></tr>
 
 for f in $( ls /library/zims/index ); do
     filename="${f%%.*}"
-    zim_size=`du -c /library/zims/content/$filename* | grep total | awk '{print $1}'`
+    zim_size=$(du -c /library/zims/content/$filename* | awk 'END {print $1}')
     idx_size=`du -s /library/zims/index/$f  | awk '{print $1}'`
     tot_size=$((zim_size + idx_size))
     echo $filename, $zim_size, $idx_size
