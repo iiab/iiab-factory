@@ -9,12 +9,12 @@ zim_list = glob.glob('/library/zims/index/*')
 for zim_idx in zim_list:
     zim_name = os.path.basename(zim_idx).split('.')[0]
     print zim_name
-    cmdstr = 'du -ch /library/zims/content/' + zim_name + '* | grep total'
+    cmdstr = 'du -ch /library/zims/content/' + zim_name + '* | tail -n 1'
     args = shlex.split(cmdstr)
     total = subprocess.check_output(args, shell=True)
     print total
 
- du -ch *zip | grep total
+ du -ch *zip | tail -n 1
 
  args = shlex.split(job_info['job_command'])
     job_info['subproc'] = subprocess.Popen(args, stdout=job_info['file'], stderr=subprocess.STDOUT)
