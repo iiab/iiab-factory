@@ -79,13 +79,6 @@ custom_hostname() {
   }' | sort -k1,1n -k2,2V | cut -d' ' -f2- | sed 's#^#http://#'
 }
 
-unattended_upgrades_running() {
-    [[ $(systemctl is-active apt-daily-upgrade.service 2> /dev/null) =~ ^(active|activating|deactivating)$ ]] && return
-    local pid
-    pid=$(cat /var/run/unattended-upgrades.pid 2> /dev/null) || return
-    [[ $pid =~ ^[0-9]+$ ]] && grep -qs unattended-upgrade /proc/$pid/cmdline
-}
-
 if [[ $(id -un) != "root" ]]; then
     echo -e "\nPlease run: sudo iiab\n"
     exit 1
@@ -109,24 +102,22 @@ if [ $# -ne 0 ]; then
     printf '%s\n' "$@" >> /etc/iiab/pr-queue
 fi
 
-# On a new image, apt-daily and unattended-upgrades can hold apt's locks for a
-# long time.  Before the first apt command below, pause their timers until the
-# next reboot (which undoes 'mask --runtime') and let a running upgrade finish.
-if [ ! -f $FLAGDIR/iiab-complete ]; then
+# On a new image, automatic OS updates can hold apt's locks for a long time.  So
+# pause them until the next reboot, and wait for an upgrade that's already running.
+if [ ! -f $FLAGDIR/iiab-complete ] && ! $IS_CHROOT; then
     systemctl stop apt-daily.timer apt-daily-upgrade.timer || true    # Overrides 'set -e'
     systemctl mask --runtime apt-daily.timer apt-daily-upgrade.timer || true
-    # Cancel an upgrade that's queued behind apt-daily.service, but not a running one
-    unattended_upgrades_running || systemctl stop apt-daily-upgrade.service || true
-    systemctl stop apt-daily.service || true    # It only downloads
-    if unattended_upgrades_running; then
-        echo -e "\nWaiting for unattended-upgrades to finish installing OS updates, which can take"
-        echo -e "a long time on a new image (progress in /var/log/unattended-upgrades/)...\n"
-        echo -e "Please don't run apt in another window.  If you press Ctrl-C, run 'sudo iiab'"
-        echo -e "later to continue.\n"
-        while unattended_upgrades_running; do
-            sleep 10
-        done
-    fi
+    # Cancel an upgrade that's queued behind apt-daily.service, which only downloads
+    [[ $(systemctl is-active apt-daily-upgrade.service) == inactive ]] &&
+        systemctl stop apt-daily-upgrade.service || true
+    systemctl stop apt-daily.service || true
+    echo -e "\nAutomatic OS updates are paused until the next reboot.  Please don't run apt in"
+    echo -e "another window during this install.\n"
+    # systemctl gives no answer for a moment while systemd itself is upgraded
+    until [[ $(systemctl is-active apt-daily-upgrade.service) =~ ^(inactive|failed)$ ]]; do
+        echo "Waiting for OS updates to finish (progress in /var/log/unattended-upgrades/)..."
+        sleep 30
+    done
 fi
 
 # 1. Subroutine for B.  Returns true (0) if username ($1) exists with password ($2)
