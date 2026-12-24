@@ -102,6 +102,23 @@ if [ $# -ne 0 ]; then
     printf '%s\n' "$@" >> /etc/iiab/pr-queue
 fi
 
+# On a new image, automatic OS updates can hold apt's locks for a long time.  So
+# pause them until the next reboot, and wait for an upgrade that's already running.
+if [ ! -f $FLAGDIR/iiab-complete ] && ! $IS_CHROOT; then
+    systemctl stop apt-daily.timer apt-daily-upgrade.timer || true    # Overrides 'set -e'
+    systemctl mask --runtime apt-daily.timer apt-daily-upgrade.timer || true
+    # Cancel an upgrade that's queued behind apt-daily.service, which only downloads
+    [[ $(systemctl is-active apt-daily-upgrade.service) == inactive ]] &&
+        systemctl stop apt-daily-upgrade.service || true
+    systemctl stop apt-daily.service || true
+    echo -e "\nAutomatic OS updates are paused until the next reboot.  Please don't run apt in"
+    echo -e "another window during this install.\n"
+    # systemctl gives no answer for a moment while systemd itself is upgraded
+    until [[ $(systemctl is-active apt-daily-upgrade.service) =~ ^(inactive|failed)$ ]]; do
+        echo "Waiting for OS updates to finish (progress in /var/log/unattended-upgrades/)..."
+        sleep 30
+    done
+fi
 
 # 1. Subroutine for B.  Returns true (0) if username ($1) exists with password ($2)
 $($MFABT) &&
