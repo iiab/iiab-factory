@@ -79,30 +79,6 @@ custom_hostname() {
   }' | sort -k1,1n -k2,2V | cut -d' ' -f2- | sed 's#^#http://#'
 }
 
-# On a new image, apt-daily and unattended-upgrades can hold apt's locks for a
-# long time, and maintenance jobs slow the install down.  Their timers that are
-# enabled stay off until IIAB is installed: they are listed in $TIMERS_OFF and
-# enabled again when this script exits, except across its own reboot.
-TIMERS_OFF=$FLAGDIR/timers-disabled
-disable_timers() {
-    if [ ! -f $TIMERS_OFF ]; then
-        systemctl list-unit-files --state=enabled --no-legend apt-daily.timer \
-            apt-daily-upgrade.timer apt-listchanges.timer man-db.timer \
-            plocate-updatedb.timer fstrim.timer e2scrub_all.timer \
-            phpsessionclean.timer | cut -d' ' -f1 > $TIMERS_OFF
-    fi
-    if [ -s $TIMERS_OFF ]; then
-        systemctl disable --now $(cat $TIMERS_OFF) || true    # Overrides 'set -e'
-    fi
-    systemctl stop apt-daily.service 2> /dev/null || true    # It only downloads
-    trap enable_timers EXIT
-}
-enable_timers() {
-    if [ -s $TIMERS_OFF ]; then
-        systemctl enable --now $(cat $TIMERS_OFF) || true    # Overrides 'set -e'
-    fi
-    rm -f $TIMERS_OFF
-}
 unattended_upgrades_running() {
     [[ $(systemctl is-active apt-daily-upgrade.service 2> /dev/null) =~ ^(active|activating|deactivating)$ ]] && return
     local pid
@@ -133,12 +109,20 @@ if [ $# -ne 0 ]; then
     printf '%s\n' "$@" >> /etc/iiab/pr-queue
 fi
 
-# Before the first apt command below
+# On a new image, apt-daily and unattended-upgrades can hold apt's locks for a
+# long time.  Before the first apt command below, pause their timers until the
+# next reboot (which undoes 'mask --runtime') and let a running upgrade finish.
 if [ ! -f $FLAGDIR/iiab-complete ]; then
-    disable_timers
+    systemctl stop apt-daily.timer apt-daily-upgrade.timer || true    # Overrides 'set -e'
+    systemctl mask --runtime apt-daily.timer apt-daily-upgrade.timer || true
+    # Cancel an upgrade that's queued behind apt-daily.service, but not a running one
+    unattended_upgrades_running || systemctl stop apt-daily-upgrade.service || true
+    systemctl stop apt-daily.service || true    # It only downloads
     if unattended_upgrades_running; then
         echo -e "\nWaiting for unattended-upgrades to finish installing OS updates, which can take"
         echo -e "a long time on a new image (progress in /var/log/unattended-upgrades/)...\n"
+        echo -e "Please don't run apt in another window.  If you press Ctrl-C, run 'sudo iiab'"
+        echo -e "later to continue.\n"
         while unattended_upgrades_running; do
             sleep 10
         done
@@ -560,7 +544,6 @@ if ! $($MFABT); then
     # Both 'apt' installs to /boot and IIAB installs require Internet (e.g. NTP).
     if ! $IS_CHROOT && { (( bootupTime < bootDirLastModFile )) || $($reboot_needed); }; then
         echo -e "\nREBOOTING NOW - please RUN 'sudo iiab' AFTER IT REBOOTS\n"
-        trap - EXIT    # The timers stay off across this reboot
         reboot
         exit 0    # Nec to avoid bogus continuation & misleading output below
     fi
@@ -645,7 +628,6 @@ if $(systemctl -q is-active transmission-daemon) && ! $IS_CHROOT; then
     transmission-remote -n Admin:changeme -t all --start
 fi
 
-enable_timers
 touch $FLAGDIR/iiab-complete
 
 # K. Educate Implementers prior to rebooting!
