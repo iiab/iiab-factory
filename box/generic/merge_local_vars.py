@@ -31,13 +31,7 @@ def main():
         print("File " + merge_file + " not found.")
         sys.exit(1)
 
-    try:
-        local_vars = read_yaml(iiab_local_vars_file)
-    except:
-        pass # OK if local_vars does not exist
-
-    if  type(local_vars) == type(None):
-        local_vars = {}
+    local_vars, _ = read_local_vars()
 
     if args.preserve:
         print("preserving values in local_vars")
@@ -69,18 +63,13 @@ def write_iiab_local_vars(delta_vars, strip_comments=False, strip_defaults=False
             f.write(line)
 
 def merge_local_vars(delta_vars, strip_comments=False, strip_defaults=False):
-    local_vars_lines = []
     output_lines = []
-    local_vars = {}
-    default_vars = {}
     defined = {}
     undefined = {}
     defaults_to_skip = []
     separator_found = False
 
-    local_vars = read_yaml(iiab_local_vars_file)
-    with open(iiab_local_vars_file) as f:
-        local_vars_lines = f.readlines()
+    local_vars, local_vars_lines = read_local_vars()
 
     default_vars = read_yaml(default_vars_file)
     if strip_defaults:
@@ -149,6 +138,16 @@ def merge_local_vars(delta_vars, strip_comments=False, strip_defaults=False):
         output_lines.append(line)
 
     return output_lines
+
+def read_local_vars():
+    try:
+        with open(iiab_local_vars_file) as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return {}, []
+
+    values = yaml.safe_load(''.join(lines))
+    return ({} if values is None else values), lines
 
 # from adm_lib
 def read_yaml(file_name, loader=yaml.SafeLoader):
