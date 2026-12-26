@@ -1,0 +1,527 @@
+#!/bin/bash
+# Install a prebuilt IIAB host bundle onto a Debian 13 (Trixie) amd64 host.
+#
+# Usage:
+#   sudo iiab-bundle [--edition tiny|small] [--bundle-url URL]
+#                    [--bundle-file PATH] [--repo OWNER/REPO]
+#                    [--force] [--keep] [--help]
+#
+# By default, the latest matching bundle is downloaded from GitHub Releases in
+# iiab/iiab.  The bundle contains a local APT repository plus the IIAB payload;
+# the host's own package database and system files are preserved apart from
+# the IIAB-owned files and packages described in the bundle manifest.
+
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+APTPATH=/usr/bin
+REPO=${IIAB_BUNDLE_REPO:-iiab/iiab}
+EDITION=${IIAB_BUNDLE_EDITION:-small}
+BUNDLE_URL=${IIAB_BUNDLE_URL:-}
+BUNDLE_FILE=""
+FORCE=false
+KEEP=false
+TMP=""
+POLICY_RC="/usr/sbin/policy-rc.d"
+POLICY_TOUCHED=false
+HAS_POLICY_BACKUP=false
+
+log() {
+    printf '\n==> %s\n' "$*"
+}
+
+warn() {
+    printf '\nWARNING: %s\n' "$*" >&2
+}
+
+die() {
+    printf '\nERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: sudo iiab-bundle [OPTIONS]
+
+Install a prebuilt Internet-in-a-Box host bundle on Debian 13 (Trixie) amd64.
+
+Options:
+  -e, --edition EDITION   Bundle edition to install (tiny or small; default: small)
+      --bundle-url URL    Download bundle from this URL instead of GitHub Releases
+      --bundle-file PATH  Use an already-downloaded .host.tar.zst bundle
+      --repo OWNER/REPO   GitHub repository to query (default: iiab/iiab)
+      --force             Continue even if /etc/iiab or /opt/iiab/iiab exists
+      --keep              Keep temporary download/extraction directory
+  -h, --help              Show this help
+
+Examples:
+  sudo iiab-bundle
+  sudo iiab-bundle --edition tiny
+  sudo iiab-bundle --bundle-file /tmp/iiab-8.3-debian13-small-amd64-....host.tar.zst
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -e|--edition)
+            [[ $# -ge 2 ]] || die "--edition requires a value"
+            EDITION=$2
+            shift 2
+            ;;
+        --bundle-url)
+            [[ $# -ge 2 ]] || die "--bundle-url requires a value"
+            BUNDLE_URL=$2
+            shift 2
+            ;;
+        --bundle-file)
+            [[ $# -ge 2 ]] || die "--bundle-file requires a value"
+            BUNDLE_FILE=$2
+            shift 2
+            ;;
+        --repo)
+            [[ $# -ge 2 ]] || die "--repo requires a value"
+            REPO=$2
+            shift 2
+            ;;
+        --force)
+            FORCE=true
+            shift
+            ;;
+        --keep)
+            KEEP=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            die "Unknown option: $1"
+            ;;
+    esac
+done
+
+[[ $EDITION =~ ^[a-z0-9_]+$ ]] || die "Invalid edition name: $EDITION"
+[[ $(id -u) -eq 0 ]] || die "Please run: sudo iiab-bundle"
+
+restore_policy_rc() {
+    if $POLICY_TOUCHED; then
+        if $HAS_POLICY_BACKUP && [[ -f "$TMP/policy-rc.d.orig" ]]; then
+            cp -a "$TMP/policy-rc.d.orig" "$POLICY_RC"
+        else
+            rm -f "$POLICY_RC"
+        fi
+        POLICY_TOUCHED=false
+    fi
+}
+
+cleanup() {
+    restore_policy_rc || true
+    if [[ -n $TMP && -d $TMP ]]; then
+        if $KEEP; then
+            printf '\nTemporary files kept at: %s\n' "$TMP"
+        else
+            rm -rf -- "$TMP"
+        fi
+    fi
+}
+trap cleanup EXIT
+
+ensure_prereqs() {
+    local missing=() pkgs=()
+    command -v curl >/dev/null 2>&1 || { missing+=(curl); pkgs+=(curl); }
+    command -v python3 >/dev/null 2>&1 || { missing+=(python3); pkgs+=(python3); }
+    command -v zstd >/dev/null 2>&1 || { missing+=(zstd); pkgs+=(zstd); }
+    command -v tar >/dev/null 2>&1 || { missing+=(tar); pkgs+=(tar); }
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        log "Installing required tools: ${missing[*]}"
+        $APTPATH/apt-get update
+        $APTPATH/apt-get -y install "${pkgs[@]}"
+    fi
+}
+
+check_host() {
+    [[ -f /etc/os-release ]] || die "/etc/os-release not found; Debian 13 is required"
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    if [[ ${ID:-} != "debian" || ${VERSION_ID:-} != "13" ]]; then
+        die "Host mode currently supports Debian 13 (trixie) amd64 only (found: ${PRETTY_NAME:-unknown})"
+    fi
+    if [[ -n ${VERSION_CODENAME:-} && ${VERSION_CODENAME} != "trixie" ]]; then
+        die "Host mode requires Debian 13 'trixie' (found codename: ${VERSION_CODENAME})"
+    fi
+    [[ $(dpkg --print-architecture) == "amd64" ]] ||
+        die "Host mode currently supports amd64 only (found: $(dpkg --print-architecture))"
+    [[ -d /run/systemd/system ]] || die "systemd must be running on the host"
+    if ! $FORCE && [[ -e /etc/iiab/iiab.env || -e /etc/iiab/local_vars.yml || -e /opt/iiab/iiab ]]; then
+        die "An IIAB installation or /etc/iiab configuration already exists. Re-run with --force to continue anyway."
+    fi
+}
+
+resolve_github_asset() {
+    local releases_json="$TMP/releases.json"
+    curl -fsSL --retry 4 --retry-delay 5 \
+        -H "Accept: application/vnd.github+json" \
+        -H "User-Agent: iiab-bundle" \
+        "https://api.github.com/repos/${REPO}/releases?per_page=100" \
+        -o "$releases_json"
+    python3 - "$EDITION" "$releases_json" <<'PY'
+import json, re, sys
+edition, path = sys.argv[1], sys.argv[2]
+releases = json.load(open(path, encoding="utf-8"))
+pattern = re.compile(rf"^iiab-.+-debian13-{re.escape(edition)}-amd64-.+\.host\.tar\.zst$")
+def sort_key(release):
+    return release.get("published_at") or release.get("created_at") or ""
+for release in sorted(releases, key=sort_key, reverse=True):
+    for asset in release.get("assets", []):
+        if pattern.match(asset.get("name", "")):
+            name = asset["name"]
+            url = asset["browser_download_url"]
+            digest = asset.get("digest") or ""
+            if digest.startswith("sha256:"):
+                digest = digest.split(":", 1)[1]
+            print(name)
+            print(url)
+            print(digest)
+            sys.exit(0)
+sys.stderr.write(f"No matching Debian 13 amd64 host bundle found for edition '{edition}' in release list\n")
+sys.exit(1)
+PY
+}
+
+download_bundle() {
+    local expected_sha=""
+    if [[ -n $BUNDLE_FILE ]]; then
+        [[ -f $BUNDLE_FILE ]] || die "Bundle file not found: $BUNDLE_FILE"
+        BUNDLE_PATH=$(realpath "$BUNDLE_FILE")
+        BUNDLE_NAME=$(basename "$BUNDLE_PATH")
+        [[ -f "${BUNDLE_PATH}.sha256" ]] && expected_sha=$(awk 'NR==1 {print $1}' "${BUNDLE_PATH}.sha256")
+    else
+        if [[ -z $BUNDLE_URL ]]; then
+            log "Looking up the latest Debian 13 $EDITION host bundle in ${REPO} releases"
+            local asset_info
+            asset_info=$(resolve_github_asset) || die "Could not find a matching host bundle release asset"
+            mapfile -t parts <<< "$asset_info"
+            BUNDLE_NAME=${parts[0]:-}
+            BUNDLE_URL=${parts[1]:-}
+            expected_sha=${parts[2]:-}
+            [[ -n $BUNDLE_NAME && -n $BUNDLE_URL ]] || die "Could not parse GitHub release asset information"
+        else
+            BUNDLE_NAME=$(basename "${BUNDLE_URL%%\?*}")
+        fi
+        BUNDLE_PATH="$TMP/$BUNDLE_NAME"
+        log "Downloading $BUNDLE_NAME"
+        curl -fL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 \
+            -o "$BUNDLE_PATH" "$BUNDLE_URL"
+        if [[ -z $expected_sha ]]; then
+            if curl -fsSL --retry 2 "${BUNDLE_URL}.sha256" -o "$TMP/bundle.sha256" 2>/dev/null; then
+                expected_sha=$(awk 'NR==1 {print $1}' "$TMP/bundle.sha256")
+            fi
+        fi
+    fi
+
+    if [[ -n $expected_sha ]]; then
+        local actual_sha
+        actual_sha=$(sha256sum "$BUNDLE_PATH" | awk '{print $1}')
+        if [[ $actual_sha != "$expected_sha" ]]; then
+            die "Bundle SHA256 mismatch (expected $expected_sha, got $actual_sha)"
+        fi
+        log "SHA256 verified"
+    else
+        warn "No SHA256 checksum was available for $BUNDLE_PATH; continuing without verification"
+    fi
+}
+
+extract_metadata() {
+    EXTRACT="$TMP/extract"
+    mkdir -p "$EXTRACT"
+    log "Extracting bundle metadata and APT repository"
+    zstd -dc -- "$BUNDLE_PATH" | tar -xf - -C "$EXTRACT" \
+        --exclude='.iiab-bundle/payload' --exclude='.iiab-bundle/payload/*'
+    [[ -f "$EXTRACT/.iiab-bundle/manifest.json" ]] || die "Bundle is missing .iiab-bundle/manifest.json"
+    [[ -f "$EXTRACT/.iiab-bundle/apt/Packages" ]] || die "Bundle is missing .iiab-bundle/apt/Packages"
+}
+
+validate_manifest() {
+    log "Validating bundle manifest"
+    python3 - "$EXTRACT/.iiab-bundle/manifest.json" "$EDITION" "$TMP" <<'PY'
+import json, pathlib, sys
+manifest_path, requested_edition, tmp = sys.argv[1:4]
+manifest = json.load(open(manifest_path, encoding="utf-8"))
+errors = []
+
+def expect(cond, msg):
+    if not cond:
+        errors.append(msg)
+
+expect(manifest.get("format") == 1, f"unsupported format: {manifest.get('format')}")
+expect(manifest.get("mode") == "host", f"unsupported mode: {manifest.get('mode')}")
+os_info = manifest.get("os") or {}
+expect(os_info.get("id") == "debian", f"bundle OS id is {os_info.get('id')!r}, expected 'debian'")
+expect(str(os_info.get("version_id")) == "13", f"bundle OS version is {os_info.get('version_id')!r}, expected '13'")
+expect(os_info.get("codename") == "trixie", f"bundle OS codename is {os_info.get('codename')!r}, expected 'trixie'")
+expect(os_info.get("architecture") == "amd64", f"bundle arch is {os_info.get('architecture')!r}, expected 'amd64'")
+bundle_edition = manifest.get("edition")
+expect(bundle_edition == requested_edition,
+       f"bundle edition is {bundle_edition!r}, requested {requested_edition!r}")
+if errors:
+    sys.stderr.write("Manifest validation failed:\n" + "\n".join(f"  - {e}" for e in errors) + "\n")
+    sys.exit(1)
+
+packages = list(manifest.get("packages", []))
+for pkg in manifest.get("baseline_packages", []):
+    if pkg not in packages:
+        packages.append(pkg)
+pathlib.Path(tmp, "packages.txt").write_text("\n".join(packages) + ("\n" if packages else ""), encoding="utf-8")
+iiab = manifest.get("iiab") or {}
+print(
+    f"Bundle: {manifest.get('bundle_name')} "
+    f"(edition={bundle_edition}, IIAB {iiab.get('base_version', '?')}, "
+    f"commit={str(iiab.get('commit', '?'))[:12]})"
+)
+print(f"Payload files: {manifest.get('payload_files', 0)}; packages to check: {len(packages)}")
+PY
+}
+
+install_apt_packages() {
+    log "Registering bundle APT repository and installing packages"
+    local apt_tmp="$TMP/apt-state"
+    mkdir -p "$apt_tmp/sources.list.d" "$apt_tmp/lists/partial" "$apt_tmp/cache/archives/partial"
+    : > "$apt_tmp/sources.list"
+    if [[ -f /etc/apt/sources.list ]]; then
+        cp /etc/apt/sources.list "$apt_tmp/sources.list"
+    fi
+    local f base
+    shopt -s nullglob
+    for f in /etc/apt/sources.list.d/*; do
+        base=$(basename "$f")
+        ln -sf "$f" "$apt_tmp/sources.list.d/$base"
+    done
+    shopt -u nullglob
+    printf 'deb [trusted=yes] file:%s/.iiab-bundle/apt ./\n' "$EXTRACT" > "$apt_tmp/sources.list.d/00-iiab-bundle.list"
+
+    APT_OPTS=(
+        -o "Dir::Etc::sourcelist=$apt_tmp/sources.list"
+        -o "Dir::Etc::sourceparts=$apt_tmp/sources.list.d"
+        -o "Dir::State::lists=$apt_tmp/lists"
+        -o "Dir::Cache=$apt_tmp/cache"
+        -o "Acquire::Retries=5"
+    )
+
+    if [[ -f $POLICY_RC ]]; then
+        cp -a "$POLICY_RC" "$TMP/policy-rc.d.orig"
+        HAS_POLICY_BACKUP=true
+    fi
+    printf '#!/bin/sh\nexit 101\n' > "$POLICY_RC"
+    chmod 0755 "$POLICY_RC"
+    POLICY_TOUCHED=true
+
+    $APTPATH/apt-get "${APT_OPTS[@]}" -qq update
+    mapfile -t PACKAGES < "$TMP/packages.txt"
+    if [[ ${#PACKAGES[@]} -gt 0 ]]; then
+        $APTPATH/apt-get -y --no-install-recommends \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            "${APT_OPTS[@]}" install "${PACKAGES[@]}"
+    fi
+    restore_policy_rc
+}
+
+extract_payload() {
+    log "Extracting IIAB payload"
+    zstd -dc -- "$BUNDLE_PATH" | tar -xf - -C / \
+        --wildcards --strip-components=2 --xattrs --xattrs-include='*' \
+        --exclude='.iiab-bundle/payload/etc/machine-id' \
+        --exclude='.iiab-bundle/payload/etc/ssh/*' \
+        --exclude='.iiab-bundle/payload/root/*' \
+        --exclude='.iiab-bundle/payload/home/*' \
+        '.iiab-bundle/payload/*'
+}
+
+extract_local_vars() {
+    mkdir -p /etc/iiab
+    zstd -dc -- "$BUNDLE_PATH" | tar -xf - -C / \
+        --wildcards --strip-components=2 \
+        '.iiab-bundle/payload/etc/iiab/local_vars.yml'
+}
+
+create_system_users() {
+    log "Creating IIAB system groups/users not already on the host"
+    python3 - "$EXTRACT/.iiab-bundle/manifest.json" <<'PY'
+import json, subprocess, sys
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+admin_user = (manifest.get("iiab") or {}).get("admin_user") or "iiab-admin"
+admin_group = "iiab-admin"
+try:
+    for line in open("/etc/iiab/local_vars.yml", encoding="utf-8"):
+        if line.startswith("admin_console_group:"):
+            admin_group = line.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"")
+except OSError:
+    pass
+
+def run(cmd):
+    try:
+        return subprocess.run(cmd, check=False, text=True, capture_output=True)
+    except OSError as exc:
+        sys.stderr.write(f"Failed to run {cmd}: {exc}\n")
+        return None
+
+def group_exists(name):
+    res = run(["getent", "group", name])
+    return res is not None and res.returncode == 0
+
+def user_exists(name):
+    res = run(["id", "-u", name])
+    return res is not None and res.returncode == 0
+
+for group in manifest.get("groups", []):
+    name = group.get("name")
+    if not name or group_exists(name):
+        continue
+    cmd = ["groupadd"] + (["--system"] if group.get("system") else []) + [name]
+    res = run(cmd)
+    if res and res.returncode != 0:
+        sys.stderr.write(f"WARNING: groupadd {name} failed: {res.stderr.strip()}\n")
+
+for user in manifest.get("users", []):
+    name = user.get("name")
+    if not name or name == admin_user or user_exists(name):
+        continue
+    primary_group = user.get("primary_group") or ""
+    cmd = ["useradd", "-M"]
+    if user.get("system"):
+        cmd.append("--system")
+    if primary_group and group_exists(primary_group):
+        cmd += ["-g", primary_group]
+    home = user.get("home") or ""
+    if home:
+        cmd += ["-d", home]
+    shell = user.get("shell") or "/bin/false"
+    cmd += ["-s", shell]
+    gecos = user.get("gecos") or ""
+    if gecos:
+        cmd += ["-c", gecos]
+    cmd.append(name)
+    res = run(cmd)
+    if res and res.returncode != 0:
+        sys.stderr.write(f"WARNING: useradd {name} failed: {res.stderr.strip()}\n")
+        continue
+    for extra_group in user.get("groups", []):
+        if extra_group and group_exists(extra_group):
+            res = run(["usermod", "-aG", extra_group, name])
+            if res and res.returncode != 0:
+                sys.stderr.write(
+                    f"WARNING: adding {name} to {extra_group} failed: {res.stderr.strip()}\n"
+                )
+
+for group in manifest.get("groups", []):
+    name = group.get("name")
+    if not name or not group_exists(name):
+        continue
+    for member in group.get("members", []):
+        if member and member != admin_user and user_exists(member):
+            run(["usermod", "-aG", name, member])
+
+if admin_group and not group_exists(admin_group):
+    run(["groupadd", admin_group])
+PY
+}
+
+iiab_var_value() {
+    local v1 v2
+    v1=$(grep "^$1:[[:space:]]" /opt/iiab/iiab/vars/default_vars.yml 2>/dev/null | tail -1 | sed "s/^$1:[[:space:]]\+//; s/#.*//; s/[[:space:]]*$//; s/^\(['\"]\)\(.*\)\1$/\2/")
+    v2=$(grep "^$1:[[:space:]]" /etc/iiab/local_vars.yml 2>/dev/null | tail -1 | sed "s/^$1:[[:space:]]\+//; s/#.*//; s/[[:space:]]*$//; s/^\(['\"]\)\(.*\)\1$/\2/")
+    if [[ -n $v2 ]]; then
+        printf '%s\n' "$v2"
+    else
+        printf '%s\n' "$v1"
+    fi
+}
+
+create_admin_user() {
+    local admin_user published_pwd admin_group can_sudo install_user
+    admin_user=$(iiab_var_value iiab_admin_user)
+    [[ -n $admin_user ]] || admin_user=iiab-admin
+    published_pwd=$(iiab_var_value iiab_admin_published_pwd)
+    [[ -n $published_pwd ]] || published_pwd=g0adm1n
+    admin_group=$(iiab_var_value admin_console_group)
+    [[ -n $admin_group ]] || admin_group=iiab-admin
+    can_sudo=$(iiab_var_value iiab_admin_can_sudo)
+    install_user=$(iiab_var_value iiab_admin_user_install)
+    if [[ ${install_user,,} == "false" ]]; then
+        return 0
+    fi
+
+    if [[ $admin_user == "root" ]]; then
+        log "iiab_admin_user is root; not creating a separate account"
+        return 0
+    fi
+
+    getent group "$admin_group" >/dev/null || groupadd "$admin_group"
+    if ! id -u "$admin_user" >/dev/null 2>&1; then
+        log "Creating user $admin_user (in group $admin_group)"
+        if getent group "$admin_user" >/dev/null; then
+            useradd -m -s /bin/bash -g "$admin_user" "$admin_user"
+        else
+            useradd -m -s /bin/bash "$admin_user"
+        fi
+        printf '%s:%s\n' "$admin_user" "$published_pwd" | chpasswd
+        warn "User '$admin_user' has the published default password '$published_pwd'. Change it with: sudo passwd $admin_user"
+    else
+        log "User $admin_user already exists; preserving its password"
+    fi
+    usermod -aG "$admin_group" "$admin_user"
+    if [[ ${can_sudo,,} != "false" ]]; then
+        usermod -aG sudo "$admin_user"
+    else
+        gpasswd -d "$admin_user" sudo >/dev/null 2>&1 || true
+    fi
+}
+
+configure_host() {
+    log "Configuring host-specific IIAB network settings"
+    if [[ ! -f /etc/iiab/uuid ]] && command -v uuidgen >/dev/null 2>&1; then
+        uuidgen > /etc/iiab/uuid
+    fi
+    mkdir -p /etc/ansible/facts.d
+    cp /opt/iiab/iiab/scripts/local_facts.fact /etc/ansible/facts.d/local_facts.fact
+    chmod 0755 /etc/ansible/facts.d/local_facts.fact
+    systemctl daemon-reload
+
+    (
+        cd /opt/iiab/iiab
+        export PATH="/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ./iiab-network
+    )
+}
+
+main() {
+    check_host
+    ensure_prereqs
+    TMP=$(mktemp -d /var/tmp/iiab-bundle.XXXXXX)
+    download_bundle
+    extract_metadata
+    validate_manifest
+    install_apt_packages
+    extract_local_vars
+    create_system_users
+    create_admin_user
+    extract_payload
+    configure_host
+
+    cat <<EOF
+
+Internet-in-a-Box host bundle installation complete.
+
+  State file: /etc/iiab/iiab_state.yml
+  Admin UI:   http://box.lan/admin (after reboot)
+  Logs:       /opt/iiab/iiab/iiab-install.log
+              /opt/iiab/iiab/iiab-network.log
+
+Please reboot the machine now to start all IIAB services:
+  sudo reboot
+EOF
+}
+
+main "$@"

@@ -1,0 +1,22 @@
+#!/bin/bash
+# Copied from: https://github.com/iiab/iiab-factory/blob/master/bundle.txt
+
+# To quickly install Internet-in-a-Box (IIAB) on Debian 13 (Trixie) amd64
+# using a prebuilt host bundle (including Ansible and collections, so no
+# galaxy.ansible.com / PyPI download is needed), run:
+#
+#             curl iiab.io/bundle.txt | bash
+#
+# Pass installer options after "-s --", e.g.:
+#
+#             curl iiab.io/bundle.txt | bash -s -- --edition tiny
+#
+# See https://github.com/iiab/iiab/wiki/IIAB-Installation for manual installs
+# and https://FAQ.IIAB.IO for general help.
+
+set -e
+
+sudo curl -fsSL https://raw.githubusercontent.com/iiab/iiab-factory/master/iiab-bundle \
+    -o /usr/sbin/iiab-bundle
+sudo chmod 0755 /usr/sbin/iiab-bundle
+sudo /usr/sbin/iiab-bundle "$@"
